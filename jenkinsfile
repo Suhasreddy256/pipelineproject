@@ -1,0 +1,135 @@
+// Jenkinsfile - builds front-end from GitHub and deploys locally to IIS site path
+pipeline {
+  // This pipeline expects the Jenkins agent to run on the IIS host (same machine)
+  // so it can write to D:\frontend13-11-2025\dist\xr-dashboard\browser without credentials.
+  agent { label 'iis-agent' }
+
+  // Optional: use NodeJS tool if configured in Jenkins. If not configured, it will use node from PATH.
+  // Uncomment and set the tool name if you have Node configured in Jenkins Global Tools.
+  // tools { nodejs 'NodeJS_16' }
+
+  environment {
+    // repo-specific build folder (adjust if your build command writes elsewhere)
+    BUILD_DIR = "dist\\xr-dashboard\\browser"
+    // Target IIS local path on the IIS machine (exact path you provided)
+    IIS_SITE_PATH = "D:\\frontend13-11-2025\\dist\\xr-dashboard\\browser"
+    // Default app pool to recycle after deploy. Change if you know your app pool name.
+    APP_POOL = "DefaultAppPool"
+  }
+
+  parameters {
+    // Allow overriding the app pool at runtime without changing the Jenkinsfile
+    string(name: 'DEPLOY_APPPOOL', defaultValue: "${env.APP_POOL}", description: 'IIS App Pool to recycle after deploy (if applicable).')
+    booleanParam(name: 'SKIP_TESTS', defaultValue: false, description: 'Skip running tests?')
+  }
+
+  triggers {
+    // Recommended: configure GitHub webhook in your repo to trigger Jenkins.
+    // Optionally enable pollSCM here if you can't set webhooks:
+    // pollSCM('H/5 * * * *')
+  }
+
+  stages {
+    stage('Checkout') {
+      steps {
+        // Checkout the pipelineproject repo. Jenkins job could also be set to SCM.
+        checkout([$class: 'GitSCM', branches: [[name: '*/terraform']],
+                  userRemoteConfigs: [[url: 'https://github.com/Suhasreddy256/pipelineproject.git']]])
+      }
+    }
+
+    stage('Install dependencies') {
+      steps {
+        bat """
+          echo ===== node & npm versions =====
+          node --version || (echo "node not found in PATH" & exit /b 1)
+          npm --version || (echo "npm not found in PATH" & exit /b 1)
+          echo ===== installing dependencies =====
+          npm ci
+        """
+      }
+    }
+
+    stage('Run tests') {
+      when { expression { return !params.SKIP_TESTS } }
+      steps {
+        bat """
+          if exist package.json (
+            echo Running tests...
+            npm test
+          ) else (
+            echo No package.json found - skipping tests
+          )
+        """
+      }
+      // by default test failures will fail the pipeline
+    }
+
+    stage('Build') {
+      steps {
+        bat """
+          echo Building the front-end...
+          npm run build
+        """
+        // Archive the built files so build artifacts are preserved in Jenkins
+        archiveArtifacts artifacts: "${env.BUILD_DIR}/**/*", fingerprint: true
+      }
+    }
+
+    stage('Deploy (local IIS path)') {
+      when {
+        expression { fileExists("${env.BUILD_DIR}") }
+      }
+      steps {
+        script {
+          echo "Workspace: ${env.WORKSPACE}"
+          echo "Build folder (relative): ${env.BUILD_DIR}"
+          echo "Target IIS path (local): ${env.IIS_SITE_PATH}"
+        }
+
+        // Use robocopy to mirror build into the IIS site folder
+        bat """
+          echo ===== Deploying to local IIS path =====
+          set SRC=%WORKSPACE%\\${BUILD_DIR}
+          set DEST=${IIS_SITE_PATH}
+          echo Source: %SRC%
+          echo Destination: %DEST%
+          if not exist "%DEST%" (
+            echo Destination does not exist. Creating...
+            mkdir "%DEST%"
+          )
+          echo Starting robocopy (mirror)...
+          robocopy "%SRC%" "%DEST%" /MIR /Z /R:3 /W:5
+          set RC=%ERRORLEVEL%
+          if %RC% GEQ 8 (
+            echo Robocopy failed with code %RC%
+            exit /b %RC%
+          )
+          echo Robocopy finished with code %RC%
+        """
+
+        // Recycle the app pool (runs locally on the IIS machine)
+        bat """
+          echo ===== Recycling app pool: ${params.DEPLOY_APPPOOL} =====
+          if exist "%windir%\\system32\\inetsrv\\appcmd.exe" (
+            "%windir%\\system32\\inetsrv\\appcmd.exe" recycle apppool /apppool.name:${params.DEPLOY_APPPOOL}
+          ) else (
+            echo appcmd.exe not found; skipping app pool recycle. If you want recycle, install IIS management tools or run as an account with rights.
+          )
+        """
+      }
+    }
+  } // stages
+
+  post {
+    success {
+      echo "Pipeline completed: build + deploy succeeded."
+    }
+    failure {
+      echo "Pipeline failed — inspect console output for errors."
+    }
+    always {
+      cleanWs()
+    }
+  }
+}
